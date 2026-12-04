@@ -284,6 +284,11 @@ describe("SessionManager", () => {
 			writes++;
 			return original(record);
 		};
+		const patch = manager.adapter.patch!.bind(manager.adapter);
+		manager.adapter.patch = (id, change) => {
+			writes++;
+			return patch(id, change);
+		};
 
 		const session = manager.create();
 		await manager.persist(session);

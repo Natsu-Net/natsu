@@ -17,7 +17,7 @@ import type { Context, Middleware } from "../context.ts";
 import type { NatsuConfig, SessionCookieConfig } from "../config.ts";
 import { endSession, ipKey, socketSessionIds } from "../live.ts";
 import { log } from "../logger.ts";
-import { MemoryAdapter, type SessionAdapter, type SessionRecord } from "./adapter.ts";
+import { MemoryAdapter, type SessionAdapter, type SessionPatch, type SessionRecord } from "./adapter.ts";
 import { SqliteAdapter } from "./sqlite.ts";
 
 export class Session {
@@ -39,14 +39,85 @@ export class Session {
 	private saving: Promise<void> | undefined;
 	private queued = false;
 	private limited = false;
+	private stored = false;
+	private readonly baseline = new Map<string, string>();
 
-	constructor(id: string, expire: number, data: Record<string, unknown> = {}, manager?: SessionManager) {
+	constructor(id: string, expire: number, data: Record<string, unknown> = {}, manager?: SessionManager, stored = false) {
 		this.id = id;
 		this.date = Math.floor(Date.now() / 1000);
 		this.expire = expire;
 		this.data = data;
 		this.manager = manager;
+		this.stored = stored;
+		if (stored) for (const [key, value] of Object.entries(data)) this.remember(key, value);
 		this.limited = manager !== undefined && manager.anonymousTtl < manager.ttl && Object.keys(data).length === 0;
+	}
+
+	private remember(key: string, value: unknown): void {
+		const text = encoded(value);
+		if (text === undefined) this.baseline.delete(key);
+		else this.baseline.set(key, text);
+	}
+
+	private changes(): SessionPatch {
+		const set: Record<string, unknown> = {};
+		const unset: string[] = [];
+		for (const [key, value] of Object.entries(this.data)) {
+			const text = encoded(value);
+			if (text === undefined) continue;
+			if (this.baseline.get(key) !== text) set[key] = value;
+		}
+		for (const key of this.baseline.keys()) {
+			if (encoded(this.data[key]) === undefined) unset.push(key);
+		}
+		return { set, unset, expires: this.expire, create: !this.stored };
+	}
+
+	private adopt(stored: Record<string, unknown>, keepLocal: boolean): void {
+		const keys = new Set([...Object.keys(this.data), ...this.baseline.keys(), ...Object.keys(stored)]);
+		for (const key of keys) {
+			if (keepLocal && encoded(this.data[key]) !== this.baseline.get(key)) continue;
+			if (Object.hasOwn(stored, key) && stored[key] !== undefined) this.data[key] = stored[key];
+			else delete this.data[key];
+			this.remember(key, this.data[key]);
+		}
+	}
+
+	/** @internal */
+	public refresh(record: SessionRecord): void {
+		this.adopt(record.data, true);
+		this.stored = true;
+		if (!this.dirty) this.expire = record.expires;
+	}
+
+	private async write(manager: SessionManager): Promise<void> {
+		const { adapter } = manager;
+		if (!adapter.patch) {
+			await adapter.save(this.toRecord());
+			this.dirty = false;
+			manager.announce({ kind: "write", id: this.id, expires: this.expire });
+			return;
+		}
+		const change = this.changes();
+		const before = new Map(this.baseline);
+		for (const [key, value] of Object.entries(change.set)) this.remember(key, value);
+		for (const key of change.unset) this.baseline.delete(key);
+		let merged: SessionRecord | undefined;
+		try {
+			merged = await adapter.patch(this.id, change);
+		} catch (error) {
+			this.baseline.clear();
+			for (const [key, text] of before) this.baseline.set(key, text);
+			throw error;
+		}
+		this.dirty = false;
+		if (!merged) {
+			this.destroyed = true;
+			return;
+		}
+		this.stored = true;
+		this.adopt(merged.data, true);
+		manager.announce({ kind: "write", id: this.id, expires: this.expire });
 	}
 
 	private promote(): void {
@@ -131,15 +202,13 @@ export class Session {
 				await previous.catch(() => undefined);
 				this.queued = false;
 				if (this.destroyed) return;
-				await manager.adapter.save(this.toRecord());
-				this.dirty = false;
+				await this.write(manager);
 			})();
 			return this.saving;
 		}
 
 		this.saving = (async () => {
-			await manager.adapter.save(this.toRecord());
-			this.dirty = false;
+			await this.write(manager);
 		})();
 		try {
 			await this.saving;
@@ -170,6 +239,23 @@ export interface SessionManagerOptions {
 	maxAnonymousPerIp?: number;
 }
 
+function encoded(value: unknown): string | undefined {
+	if (value === undefined) return undefined;
+	try {
+		return JSON.stringify(value);
+	} catch {
+		return undefined;
+	}
+}
+
+export type SessionEvent =
+	| { kind: "write"; id: string; expires?: number }
+	| { kind: "destroy"; id: string }
+	| { kind: "hold"; key: string; id: string; expires?: number }
+	| { kind: "release"; key: string; id: string };
+
+export type SessionWatcher = (event: SessionEvent) => void;
+
 /** Hooks that run right after a session is attached to a request (v1's session middleware registry). */
 export type SessionHook = (ctx: Context) => void | Promise<void>;
 
@@ -183,7 +269,9 @@ export class SessionManager {
 	public readonly renewStep: number;
 	public readonly maxAnonymousPerIp: number;
 
-	private readonly anonymous = new Map<string, Set<Session>>();
+	private readonly anonymous = new Map<string, Set<string>>();
+	private readonly heldBy = new Map<string, { key: string; expires: number }>();
+	private readonly watchers = new Set<SessionWatcher>();
 
 	/** id -> live instance. The identity map is what makes concurrent requests safe. */
 	private readonly live = new Map<string, Session>();
@@ -244,13 +332,28 @@ export class SessionManager {
 
 	private hold(session: Session, key: string): void {
 		session.holder = key;
-		const held = this.anonymous.get(key) ?? new Set<Session>();
-		this.anonymous.set(key, held);
-		held.add(session);
+		const held = this.track(key, session.id, session.expire);
+		this.announce({ kind: "hold", key, id: session.id, expires: session.expire });
 		for (const oldest of held) {
 			if (held.size <= this.maxAnonymousPerIp) break;
-			this.destroy(oldest.id).catch((error: Error) => log.warn(`[<yellow>SESSION</yellow>] dropping an anonymous session failed: ${error.message}`));
+			this.destroy(oldest).catch((error: Error) => log.warn(`[<yellow>SESSION</yellow>] dropping an anonymous session failed: ${error.message}`));
 		}
+	}
+
+	private track(key: string, id: string, expires: number): Set<string> {
+		const held = this.anonymous.get(key) ?? new Set<string>();
+		this.anonymous.set(key, held);
+		held.add(id);
+		this.heldBy.set(id, { key, expires });
+		return held;
+	}
+
+	private unhold(id: string): void {
+		const key = this.heldBy.get(id)?.key;
+		if (key === undefined) return;
+		this.heldBy.delete(id);
+		const held = this.anonymous.get(key);
+		if (held?.delete(id) && held.size === 0) this.anonymous.delete(key);
 	}
 
 	/** @internal */
@@ -258,8 +361,57 @@ export class SessionManager {
 		const key = session.holder;
 		if (key === undefined) return;
 		session.holder = undefined;
-		const held = this.anonymous.get(key);
-		if (held?.delete(session) && held.size === 0) this.anonymous.delete(key);
+		this.unhold(session.id);
+		this.announce({ kind: "release", key, id: session.id });
+	}
+
+	public watch(watcher: SessionWatcher): () => void {
+		this.watchers.add(watcher);
+		return () => this.watchers.delete(watcher);
+	}
+
+	/** @internal */
+	public announce(event: SessionEvent): void {
+		for (const watcher of [...this.watchers]) {
+			try {
+				watcher(event);
+			} catch (error) {
+				log.warn(`[<yellow>SESSION</yellow>] a session watcher threw: ${(error as Error).message}`);
+			}
+		}
+	}
+
+	public async applyRemote(event: SessionEvent): Promise<void> {
+		if (event.kind === "hold") {
+			if (!this.heldBy.has(event.id)) this.track(event.key, event.id, event.expires ?? Math.floor(Date.now() / 1000) + this.anonymousTtl);
+			return;
+		}
+		if (event.kind === "release") {
+			this.unhold(event.id);
+			return;
+		}
+		if (event.kind === "destroy") {
+			this.forget(event.id);
+			return;
+		}
+		const held = this.heldBy.get(event.id);
+		if (held && event.expires !== undefined) held.expires = event.expires;
+		const live = this.live.get(event.id);
+		if (!live) return;
+		const record = await this.adapter.load(event.id);
+		if (record) live.refresh(record);
+		else this.forget(event.id);
+	}
+
+	private forget(id: string): void {
+		const session = this.live.get(id);
+		if (session) {
+			session.destroyed = true;
+			session.holder = undefined;
+		}
+		this.live.delete(id);
+		this.unhold(id);
+		endSession(id);
 	}
 
 	/**
@@ -282,7 +434,7 @@ export class SessionManager {
 		const raced = this.live.get(id);
 		if (raced) return raced;
 
-		const session = new Session(record.id, record.expires, record.data, this);
+		const session = new Session(record.id, record.expires, record.data, this, true);
 		if (session.IsExpired()) {
 			await this.destroy(id);
 			return undefined;
@@ -295,13 +447,15 @@ export class SessionManager {
 		const session = this.live.get(id);
 		if (session) {
 			session.destroyed = true;
-			this.release(session);
+			session.holder = undefined;
 		}
 		this.live.delete(id);
+		this.unhold(id);
 		// Networkable state is keyed by session id, so a session that goes away
 		// takes its stores, its room grants and its socket fan-out with it.
 		endSession(id);
 		await this.adapter.destroy(id);
+		this.announce({ kind: "destroy", id });
 	}
 
 	public async rotate(ctx: Context, options: { keepData?: boolean } = {}): Promise<Session> {
@@ -324,10 +478,14 @@ export class SessionManager {
 		for (const [id, session] of this.live) {
 			if (!session.IsExpired(now)) continue;
 			session.destroyed = true;
-			this.release(session);
+			const key = session.holder;
+			session.holder = undefined;
+			this.unhold(id);
+			if (key !== undefined) this.announce({ kind: "release", key, id });
 			this.live.delete(id);
 			endSession(id);
 		}
+		for (const [id, held] of [...this.heldBy]) if (held.expires <= now) this.unhold(id);
 		const removed = await this.adapter.sweep(now);
 		for (const id of socketSessionIds()) {
 			if (!this.live.has(id) && !(await this.adapter.load(id))) endSession(id);
@@ -353,6 +511,10 @@ export class SessionManager {
 		return this.hooks;
 	}
 
+	public heldCount(key?: string): number {
+		return key === undefined ? this.heldBy.size : (this.anonymous.get(key)?.size ?? 0);
+	}
+
 	public liveCount(): number {
 		return this.live.size;
 	}
@@ -363,6 +525,7 @@ export class SessionManager {
 		else {
 			this.live.clear();
 			this.anonymous.clear();
+			this.heldBy.clear();
 		}
 	}
 
@@ -371,6 +534,8 @@ export class SessionManager {
 		this.timer = undefined;
 		this.live.clear();
 		this.anonymous.clear();
+		this.heldBy.clear();
+		this.watchers.clear();
 		await this.adapter.close();
 	}
 }

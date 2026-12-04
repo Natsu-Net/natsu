@@ -154,16 +154,25 @@ interface ClientFrame {
  * `Bun.serve`'s websocket callbacks are handed the socket, not the server, and
  * publishing needs the server. It is set once at start.
  */
-let liveServer: LiveServer | undefined;
+const liveServers = new Set<LiveServer>();
 
 export function setLiveServer(server: LiveServer): void {
-	liveServer = server;
+	liveServers.clear();
+	liveServers.add(server);
+}
+
+export function addLiveServer(server: LiveServer): () => void {
+	liveServers.add(server);
+	return () => liveServers.delete(server);
+}
+
+function publish(topic: string, data: string): void {
+	for (const server of liveServers) server.publish(topic, data);
 }
 
 // Live data: an invalidated tag is one frame to every socket watching it.
 onInvalidate((tags) => {
-	if (!liveServer) return;
-	for (const tag of tags) liveServer.publish(tagTopic(tag), JSON.stringify({ t: "invalidate", tag }));
+	for (const tag of tags) publish(tagTopic(tag), JSON.stringify({ t: "invalidate", tag }));
 });
 
 /**
@@ -175,7 +184,7 @@ onInvalidate((tags) => {
  */
 const publishing = new Map<string, () => void>();
 
-function ensurePublishing(server: LiveServer, found: Addressed): void {
+function ensurePublishing(found: Addressed): void {
 	const topic = topicFor(found.Class, found.scopeId);
 	if (publishing.has(topic)) return;
 
@@ -185,7 +194,7 @@ function ensurePublishing(server: LiveServer, found: Addressed): void {
 	// Patches arrive already batched per microtask by the store, so a burst of
 	// writes in one tick is one frame on the wire.
 	const stop = watch(found.instance, (patches: Patch[]) => {
-		server.publish(topic, JSON.stringify({ t: "patch", store: wire, patches }));
+		publish(topic, JSON.stringify({ t: "patch", store: wire, patches }));
 	});
 	publishing.set(topic, stop);
 }
@@ -442,7 +451,7 @@ export function liveWebSocketHandler(next?: Partial<Bun.WebSocketHandler<never>>
 						const topic = topicFor(found.Class, found.scopeId);
 						// Publishing before subscribing, so a write that lands between
 						// the two is not lost between the snapshot and the stream.
-						if (liveServer) ensurePublishing(liveServer, found);
+						ensurePublishing(found);
 						ws.subscribe(topic);
 						ws.data.topics.add(topic);
 						ws.send(JSON.stringify({ t: "sync", store: found.wire, value: snapshotOf(found.instance) }));

@@ -9,7 +9,7 @@
 import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import type { SessionAdapter, SessionRecord } from "./adapter.ts";
+import type { SessionAdapter, SessionPatch, SessionRecord } from "./adapter.ts";
 
 interface Row {
 	id: string;
@@ -54,6 +54,7 @@ export class SqliteAdapter implements SessionAdapter {
 		this.db = new Database(path, { create: true });
 		if (options.wal !== false && path !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL");
 		this.db.exec("PRAGMA synchronous = NORMAL");
+		this.db.exec("PRAGMA busy_timeout = 5000");
 		this.db.exec(
 			`CREATE TABLE IF NOT EXISTS ${table} (id TEXT PRIMARY KEY, data TEXT NOT NULL, expires INTEGER NOT NULL)`,
 		);
@@ -87,6 +88,26 @@ export class SqliteAdapter implements SessionAdapter {
 			return undefined;
 		}
 		return { id: row.id, data, expires: row.expires };
+	}
+
+	public patch(id: string, change: SessionPatch): SessionRecord | undefined {
+		return this.db.transaction(() => {
+			const row = this.selectStmt.get(id);
+			if (!row && !change.create) return undefined;
+			let data: Record<string, unknown> = {};
+			if (row) {
+				try {
+					data = JSON.parse(row.data) as Record<string, unknown>;
+				} catch {
+					data = {};
+				}
+			}
+			for (const key of change.unset) delete data[key];
+			Object.assign(data, change.set);
+			const expires = Math.floor(change.expires);
+			this.upsertStmt.run(id, JSON.stringify(data), expires);
+			return { id, data, expires };
+		}).immediate();
 	}
 
 	public save(record: SessionRecord): void {
