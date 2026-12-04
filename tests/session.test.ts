@@ -636,6 +636,34 @@ describe("middleware", () => {
 		expect((await manager.get(id))?.expire).toBeGreaterThan(before - 50);
 	});
 
+	test("rolling expiry skips the write and the cookie inside the renew step", async () => {
+		reset();
+		const manager = new SessionManager({ cookieName: "SID", ttl: 100_000, renewStep: 60, sweepInterval: 0 });
+		new Router().get("/touch", (ctx) => {
+			ctx.session.iSet("seen", true);
+			ctx.response.body = String(ctx.session.expire);
+		});
+		new Router().get("/start", (ctx) => {
+			ctx.session.Set("user", 1);
+			ctx.response.body = "ok";
+		});
+		running = await startApp(new Application({ sessions: manager }));
+
+		const start = await running.fetch("/start");
+		const cookie = (start.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+		const id = cookie.split("=")[1] ?? "";
+		const before = (await manager.adapter.load(id))?.expires ?? 0;
+
+		const again = await running.fetch("/touch", { headers: { cookie } });
+		expect(again.headers.get("set-cookie")).toBeNull();
+		expect((await manager.adapter.load(id))?.expires).toBe(before);
+
+		(await manager.get(id))!.expire = before - 120;
+		const late = await running.fetch("/touch", { headers: { cookie } });
+		expect(late.headers.get("set-cookie")).toContain("SID=");
+		expect((await manager.adapter.load(id))?.expires).toBeGreaterThan(before - 120);
+	});
+
 	test("ctx.session throws when sessions are switched off", async () => {
 		reset();
 		new Router().get("/nope", (ctx) => {
