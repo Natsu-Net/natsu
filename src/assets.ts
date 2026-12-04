@@ -2136,7 +2136,7 @@ async function readFiles(paths: string[]): Promise<Map<string, string>> {
 		const info = await stat(path).catch(() => undefined);
 		if (!info) return;
 		if (info.isDirectory()) {
-			for (const entry of await readdir(path)) await visit(join(path, entry));
+			for (const entry of (await readdir(path)).sort()) await visit(join(path, entry));
 			return;
 		}
 		if (/\.(m?js|ts|uwu|html?)$/.test(path)) out.set(path, await readFile(path, "utf8"));
