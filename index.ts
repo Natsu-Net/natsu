@@ -21,7 +21,7 @@ import { SqliteAdapter } from "./src/session/sqlite.ts";
 import { StaticFiles, parseRange } from "./src/static.ts";
 import { Assets } from "./src/assets.ts";
 import { addVary, compress, negotiate } from "./src/compress.ts";
-import { PageCache } from "./src/page-cache.ts";
+import { PageCache, outcomeOf } from "./src/page-cache.ts";
 import { island, navigable } from "./src/navigate.ts";
 import { Action, Networked, State, caller, callAction, dropScope, grantRoom, hasRoom, resolveState, resetState, revokeRoom, revokeSession, snapshotOf, stateClass, stateKeys, storeOf, topicFor, watch, wireKeyFor } from "./src/state.ts";
 import { SOCKET_PATH, endSession, liveWebSocketHandler, resetLive, setLiveHooks, setLiveServer, stopPublishing, upgradeLive } from "./src/live.ts";
@@ -36,7 +36,7 @@ export { CLog, colorize, log, setColorEnabled, setLogLevel, setLogSink, stripTag
 export { StaticFiles, parseRange };
 export { Assets };
 export { addVary, compress, negotiate };
-export { PageCache };
+export { PageCache, outcomeOf };
 export { island, navigable };
 export type { IslandOptions } from "./src/navigate.ts";
 export { Session, SessionManager, sessionMiddleware, MemoryAdapter, SqliteAdapter };
@@ -60,6 +60,7 @@ export type {
 	ModelResolver,
 	PageMeta,
 	PageSite,
+	PageSiteCache,
 	PagesOptions,
 	Render as TemplateRender,
 	ServiceConfig,
@@ -96,7 +97,7 @@ export type {
 	StylePolicy,
 } from "./src/assets/contract.ts";
 export type { CompressOptions } from "./src/compress.ts";
-export type { CachedPage, PageCacheOptions, PageRender } from "./src/page-cache.ts";
+export type { CachedPage, PageCacheOptions, PageCacheOutcome, PageRender } from "./src/page-cache.ts";
 export type { Nav, NavigateOptions } from "./src/navigate.ts";
 export type { PwaIcon, PwaManifest, PwaOptions, PwaText } from "./src/pwa.ts";
 export type { SessionAdapter, SessionRecord, MaybePromise } from "./src/session/adapter.ts";

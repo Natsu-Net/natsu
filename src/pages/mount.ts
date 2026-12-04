@@ -50,7 +50,7 @@ import { invalidate, liveScope, onInvalidate, signTags } from "../invalidate.ts"
 import { log } from "../logger.ts";
 import { scriptNonce } from "../csp.ts";
 import { navigable } from "../navigate.ts";
-import { PageCache, type PageCacheOptions } from "../page-cache.ts";
+import { PageCache, type PageCacheOptions, outcomeOf } from "../page-cache.ts";
 import { Router } from "../router.ts";
 import type { Application } from "../server.ts";
 import {
@@ -138,6 +138,7 @@ export interface PagesOptions {
 	maxKeptTags?: number;
 	/** PageCache for signed-out visitors; `false` turns it off for every page. */
 	cache?: false | Omit<PageCacheOptions, "prepare">;
+	refresh?: (ctx: Context) => boolean;
 	/** Keep cached pages rewritten by these assets (`assets.rewrite`). */
 	assets?: Assets;
 	/** Passed to every render: helpers, components and partials. */
@@ -205,10 +206,16 @@ export interface PageSite {
 	readonly css: string;
 	/** Draws `pages/_error.uwu` with a 404 (what `app.notFound` is given). */
 	readonly notFound: Handler;
+	readonly cache: PageSiteCache;
 	/** Compile again (what the development watcher calls); throws what it finds. */
 	reload(): Promise<void>;
 	/** Stop watching. */
 	close(): void;
+}
+
+export interface PageSiteCache {
+	expire(test: (key: string) => boolean): number;
+	stats(): { pages: number; fresh: number; stale: number; rendered: number };
 }
 
 /** What `ctx.locals.page` holds after a page route ran its loads. */
@@ -635,7 +642,9 @@ export async function mountPages(options: PagesOptions): Promise<PageSite> {
 				const seconds = state.cache as number;
 				// Keyed by the address as asked, prefix included: /fr/about and /about are two pages.
 				const key = ctx.localize(ctx.path) + ctx.search;
-				const kept = await cacheFor(seconds).serve(
+				const cache = cacheFor(seconds);
+				const kept = await (options.refresh?.(ctx) ? cache.renew : cache.serve).call(
+					cache,
 					key,
 					names.map((name) => secrets[name]!),
 					async (marks) => {
@@ -652,6 +661,8 @@ export async function mountPages(options: PagesOptions): Promise<PageSite> {
 					},
 				);
 				if (kept) {
+					const outcome = outcomeOf(kept);
+					if (outcome) ctx.response.headers.set("x-page-cache", outcome);
 					if (kept.prepared) options.assets?.markRewritten(ctx, kept);
 					if (kept.headTags) addHeadTags(ctx, kept.headTags);
 					return answer(ctx, kept);
@@ -816,6 +827,19 @@ export async function mountPages(options: PagesOptions): Promise<PageSite> {
 			return css;
 		},
 		notFound,
+		cache: {
+			expire: (test) => [...caches.values()].reduce((sum, cache) => sum + cache.expireWhere(test), 0),
+			stats: () => {
+				const out = { pages: 0, fresh: 0, stale: 0, rendered: 0 };
+				for (const cache of caches.values()) {
+					out.pages += cache.size;
+					out.fresh += cache.counts.fresh;
+					out.stale += cache.counts.stale;
+					out.rendered += cache.counts.rendered;
+				}
+				return out;
+			},
+		},
 		reload: () => build(compileNow()),
 		close: () => {
 			watcher?.close();

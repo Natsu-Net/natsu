@@ -5,7 +5,7 @@
 
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { invalidate } from "../src/invalidate.ts";
-import { type CachedPage, PageCache, type PageRender, filledOf } from "../src/page-cache.ts";
+import { type CachedPage, PageCache, type PageRender, filledOf, outcomeOf } from "../src/page-cache.ts";
 
 const NONCE_A = "a".repeat(32);
 const NONCE_B = "b".repeat(32);
@@ -732,5 +732,42 @@ describe("PageCache query variants", () => {
 		expect(page.renders()).toBe(before);
 		await cache.serve("/s?q=a", [NONCE_A, CSRF_A], page.draw);
 		expect(page.renders()).toBe(before + 1);
+	});
+});
+
+describe("PageCache outcomes and renewal", () => {
+	test("each answer says how it was served", async () => {
+		const cache = new PageCache({ fresh: 10, stale: 30 });
+		const page = renderer();
+		setSystemTime(new Date("2026-01-01T00:00:00Z"));
+		const first = await cache.serve("/o", [NONCE_A, CSRF_A], page.draw);
+		const second = await cache.serve("/o", [NONCE_B, CSRF_B], page.draw);
+		setSystemTime(new Date("2026-01-01T00:00:15Z"));
+		const third = await cache.serve("/o", [NONCE_B, CSRF_B], page.draw);
+		const refused = await cache.serve("/x", [NONCE_A, CSRF_A], async () => ({ body: "x", status: 200, keep: false }));
+		expect([outcomeOf(first!), outcomeOf(second!), outcomeOf(third!), outcomeOf(refused!)]).toEqual(["miss", "hit", "stale", "pass"]);
+	});
+
+	test("renew draws the page anew and keeps it, joining a render already under way", async () => {
+		const cache = new PageCache();
+		const page = renderer();
+		await cache.serve("/r", [NONCE_A, CSRF_A], page.draw);
+		const [a, b] = await Promise.all([cache.renew("/r", [NONCE_A, CSRF_A], page.draw), cache.renew("/r", [NONCE_B, CSRF_B], page.draw)]);
+		expect(page.renders()).toBe(2);
+		expect(a?.body).toEndWith("page 2");
+		expect(b?.body).toBe(`<script nonce="${NONCE_B}"></script><input value="${CSRF_B}">page 2`);
+		const kept = await cache.serve("/r", [NONCE_A, CSRF_A], page.draw);
+		expect(kept?.body).toEndWith("page 2");
+		expect(outcomeOf(kept!)).toBe("hit");
+	});
+
+	test("expireWhere makes matching pages stale and leaves the rest fresh", async () => {
+		const cache = new PageCache({ fresh: 60, stale: 60 });
+		const page = renderer();
+		for (const key of ["/a/1", "/a/2", "/b"]) await cache.serve(key, [NONCE_A, CSRF_A], page.draw);
+		expect(cache.expireWhere((key) => key.startsWith("/a/"))).toBe(2);
+		const stale = await cache.serve("/a/1", [NONCE_A, CSRF_A], page.draw);
+		const fresh = await cache.serve("/b", [NONCE_A, CSRF_A], page.draw);
+		expect([outcomeOf(stale!), outcomeOf(fresh!)]).toEqual(["stale", "hit"]);
 	});
 });

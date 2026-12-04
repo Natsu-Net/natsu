@@ -709,6 +709,27 @@ describe("caching", () => {
 		expect(await (await get("/", { headers: { "x-nonce": "xyz" } })).text()).toBe(`<script nonce="xyz"></script>1`);
 	});
 
+	test("a kept answer says x-page-cache; refresh draws anew; the site expires and counts", async () => {
+		let loads = 0;
+		source("n", () => ++loads);
+		const { get, site: mounted } = await serve(
+			{ "index.uwu": `<template>{{n}}</template>`, "other.uwu": `<template>other {{n}}</template>` },
+			{ refresh: (ctx) => ctx.headers.get("x-refresh") === "1" },
+		);
+		const first = await get("/");
+		const second = await get("/");
+		expect([await first.text(), first.headers.get("x-page-cache")]).toEqual(["1", "miss"]);
+		expect([await second.text(), second.headers.get("x-page-cache")]).toEqual(["1", "hit"]);
+		const renewed = await get("/", { headers: { "x-refresh": "1" } });
+		expect([await renewed.text(), renewed.headers.get("x-page-cache")]).toEqual(["2", "miss"]);
+		expect(await (await get("/")).text()).toBe("2");
+		await get("/other");
+		expect(mounted.cache.expire((key) => key === "/")).toBe(1);
+		const stale = await get("/");
+		expect([await stale.text(), stale.headers.get("x-page-cache")]).toEqual(["2", "stale"]);
+		expect(mounted.cache.stats()).toMatchObject({ pages: 2, stale: 1 });
+	});
+
 	test("cache: false turns it off for every page", async () => {
 		let loads = 0;
 		source("n", () => ++loads);
