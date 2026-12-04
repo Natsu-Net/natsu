@@ -35,7 +35,6 @@ afterAll(async () => {
 describe("a response that sets a cookie is never public", () => {
 	test("a static file asked for with a session cookie is private, and keeps its max-age", async () => {
 		const answer = await running.fetch("/app.js", { headers: { cookie: sessionCookie } });
-		expect(answer.headers.getSetCookie().length).toBe(1);
 		expect(answer.headers.get("cache-control")).toBe("private, max-age=18000");
 	});
 
@@ -52,9 +51,9 @@ describe("a response that sets a cookie is never public", () => {
 		expect(bare.headers.get("cache-control")).toBe("public, max-age=60, s-maxage=600, immutable");
 	});
 
-	test("a response that sets a cookie and says nothing about caching is private", async () => {
+	test("a response to a session and says nothing about caching is private, renewed or not", async () => {
 		const answer = await running.fetch("/plain", { headers: { cookie: sessionCookie } });
-		expect(answer.headers.getSetCookie().length).toBe(1);
+		expect(answer.headers.getSetCookie().length).toBe(0);
 		expect(answer.headers.get("cache-control")).toBe("private");
 		expect((await running.fetch("/plain")).headers.get("cache-control")).toBeNull();
 	});

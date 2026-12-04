@@ -126,6 +126,14 @@ export interface Filled {
 
 const fills = new WeakMap<CachedPage, Filled>();
 
+export type PageCacheOutcome = "hit" | "stale" | "miss" | "pass";
+
+const outcomes = new WeakMap<CachedPage, PageCacheOutcome>();
+
+export function outcomeOf(answer: CachedPage): PageCacheOutcome | undefined {
+	return outcomes.get(answer);
+}
+
 /** The tags a page drew, once each, or undefined when there are none or any is not a tag. */
 function tagsOf(tags: readonly string[] | undefined): readonly string[] | undefined {
 	if (!tags || tags.length === 0 || tags.length > MAX_TAGS * 4) return undefined;
@@ -266,9 +274,11 @@ export class PageCache {
 			// Most recently used last, so the oldest page is the one dropped.
 			this.entries.delete(key);
 			this.entries.set(key, kept);
+			let outcome: PageCacheOutcome = "hit";
 			if (now < kept.fresh) {
 				this.counts.fresh++;
 			} else {
+				outcome = "stale";
 				this.counts.stale++;
 				// Until a new render succeeds, the page stays served for the rest of
 				// its stale time (an API that is down shows the last good page).
@@ -278,7 +288,7 @@ export class PageCache {
 					});
 				}
 			}
-			return this.fill(kept.page, secrets);
+			return this.fill(kept.page, secrets, outcome);
 		}
 
 		// Past its stale time a page is not served; its memory goes with it.
@@ -296,9 +306,33 @@ export class PageCache {
 			const entry = await running.done;
 			if (!entry) return null;
 			if (seen > 0 && drewDropped(entry.tags, running.dropped!, seen)) return this.serve(key, secrets, render);
-			return this.fill(entry.page, secrets);
+			return this.fill(entry.page, secrets, "miss");
 		}
 		return this.draw(key, secrets, render);
+	}
+
+	public async renew(key: string, secrets: readonly string[], render: PageRender): Promise<CachedPage | null> {
+		if (key.length > MAX_KEY || !secrets.every((secret) => SECRET.test(secret))) return null;
+		this.refused.delete(key);
+		const running = this.pending.get(key);
+		if (running && !running.void && !running.dropped) {
+			const entry = await running.done;
+			return entry ? this.fill(entry.page, secrets, "miss") : null;
+		}
+		return this.draw(key, secrets, render);
+	}
+
+	public expireWhere(test: (key: string) => boolean): number {
+		const now = Date.now();
+		let count = 0;
+		for (const [key, entry] of [...this.entries]) {
+			if (!test(key)) continue;
+			count++;
+			if (entry.stale === 0) this.delete(key);
+			else this.age(key, entry, now, now + entry.stale);
+		}
+		for (const [key, running] of this.pending) if (test(key)) running.void = true;
+		return count;
 	}
 
 	/**
@@ -418,13 +452,13 @@ export class PageCache {
 						this.forget(key);
 						this.refuse(key, Date.now());
 					}
-					return page ? this.fill(page, secrets) : null;
+					return page ? this.fill(page, secrets, "pass") : null;
 				}
 				// The render put a real secret in the page: this visitor's alone. The
 				// copy kept before is older than this render, so it goes too.
 				if (secrets.some((secret) => secret !== "" && page.body.includes(secret))) {
 					if (!run.void) this.forget(key);
-					return this.fill(page, secrets);
+					return this.fill(page, secrets, "pass");
 				}
 				const body = this.prepare ? this.prepare(page.body) : page.body;
 				const now = Date.now();
@@ -447,8 +481,9 @@ export class PageCache {
 				};
 				// Forgotten while it ran, or it drew data dropped since: answer
 				// whoever asked before that, keep nothing.
-				if (!run.void && !(tags && run.dropped && tags.some((tag) => run.dropped!.has(tag)))) this.keep(key, entry, now);
-				return this.fill(entry.page, secrets);
+				const kept = !run.void && !(tags && run.dropped && tags.some((tag) => run.dropped!.has(tag)));
+				if (kept) this.keep(key, entry, now);
+				return this.fill(entry.page, secrets, kept ? "miss" : "pass");
 			} finally {
 				if (this.pending.get(key) === run) this.pending.delete(key);
 				share(entry);
@@ -522,11 +557,12 @@ export class PageCache {
 		}
 	}
 
-	private fill(page: CachedPage, secrets: readonly string[]): CachedPage {
+	private fill(page: CachedPage, secrets: readonly string[], outcome: PageCacheOutcome): CachedPage {
 		const fill = (text: string): string => this.fillText(text, secrets);
 		const { keep: _keep, tags: _tags, hold: _hold, ...answer } = page;
 		const filled = { ...answer, body: fill(page.body), ...(page.headers ? { headers: { ...page.headers } } : {}) };
 		fills.set(filled, { page, fill });
+		outcomes.set(filled, outcome);
 		return filled;
 	}
 

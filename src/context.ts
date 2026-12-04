@@ -110,8 +110,8 @@ export function parseCookies(header: string | null): Map<string, string> {
 	return out;
 }
 
-function keepCookiesPrivate(headers: Headers): void {
-	if (!headers.has("set-cookie")) return;
+function keepCookiesPrivate(headers: Headers, session = false): void {
+	if (!session && !headers.has("set-cookie")) return;
 	const control = headers.get("cache-control");
 	if (control === null) {
 		headers.set("cache-control", "private");
@@ -421,18 +421,18 @@ export class Context {
 		// A handler that builds its own Response owns it completely; we only
 		// graft on cookies and friends that middleware may have queued.
 		if (body instanceof Response) {
-			if (response.headersInitialized) {
+			if (response.headersInitialized || this.sessionLoaded) {
 				for (const [key, value] of response.headers) {
 					if (key === "set-cookie") body.headers.append(key, value);
 					else if (!body.headers.has(key)) body.headers.set(key, value);
 				}
 				try {
-					keepCookiesPrivate(body.headers);
+					keepCookiesPrivate(body.headers, this.sessionLoaded);
 				} catch {}
 			}
 			return body;
 		}
-		if (response.headersInitialized) keepCookiesPrivate(response.headers);
+		if (response.headersInitialized || this.sessionLoaded) keepCookiesPrivate(response.headers, this.sessionLoaded);
 
 		const status = response.status;
 		const headers = response.headersInitialized ? response.headers : undefined;

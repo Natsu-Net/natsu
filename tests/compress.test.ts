@@ -47,9 +47,9 @@ afterEach(async () => {
 	rmSync(root, { recursive: true, force: true });
 });
 
-async function start(): Promise<RunningApp> {
+async function start(options: Parameters<typeof compress>[0] = {}): Promise<RunningApp> {
 	const app = new Application();
-	app.use(compress());
+	app.use(compress(options));
 	running = await startApp(app);
 	return running;
 }
@@ -69,6 +69,12 @@ describe("negotiate", () => {
 		expect(negotiate("identity")).toBeUndefined();
 		expect(negotiate(null)).toBeUndefined();
 	});
+
+	test("zstd only where the order names it", () => {
+		expect(negotiate("gzip, br, zstd")).toBe("br");
+		expect(negotiate("gzip, br, zstd", ["zstd", "br", "gzip"])).toBe("zstd");
+		expect(negotiate("gzip, br, zstd;q=0", ["zstd", "br", "gzip"])).toBe("br");
+	});
 });
 
 describe("compress", () => {
@@ -81,6 +87,25 @@ describe("compress", () => {
 		const bytes = new Uint8Array(await res.arrayBuffer());
 		expect(bytes.length).toBeLessThan(PAGE.length / 10);
 		expect(brotliDecompressSync(bytes).toString()).toBe(PAGE);
+	});
+
+	test("a page goes out as zstd to a client that takes it", async () => {
+		await start();
+		const res = await raw("/page", "gzip, deflate, br, zstd");
+		expect(res.headers.get("content-encoding")).toBe("zstd");
+		expect(new TextDecoder().decode(Bun.zstdDecompressSync(new Uint8Array(await res.arrayBuffer())))).toBe(PAGE);
+	});
+
+	test("zstd off keeps pages on brotli", async () => {
+		await start({ zstd: false });
+		const res = await raw("/page", "gzip, deflate, br, zstd");
+		expect(res.headers.get("content-encoding")).toBe("br");
+	});
+
+	test("kept bodies stay brotli for a client that takes zstd", async () => {
+		await start();
+		expect((await raw("/site.css", "gzip, br, zstd")).headers.get("content-encoding")).toBe("br");
+		expect((await raw("/chunk", "gzip, br, zstd")).headers.get("content-encoding")).toBe("br");
 	});
 
 	test("gzip for a client that only takes gzip", async () => {

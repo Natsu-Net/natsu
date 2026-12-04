@@ -98,6 +98,15 @@ export class Session {
 		this.SetExpires(ttl ?? fallback ?? 60 * 60 * 24 * 7);
 	}
 
+	public RenewIfDue(step: number): boolean {
+		const lifetime = (this.limited ? this.manager?.anonymousTtl : this.manager?.ttl) ?? 60 * 60 * 24 * 7;
+		const next = Math.floor(Date.now() / 1000) + lifetime;
+		if (next - this.expire < step) return false;
+		this.expire = next;
+		this.dirty = true;
+		return true;
+	}
+
 	public IsExpired(now: number = Date.now() / 1000): boolean {
 		return this.expire <= now;
 	}
@@ -154,6 +163,7 @@ export interface SessionManagerOptions {
 	cookie?: Partial<SessionCookieConfig>;
 	/** Push expiry forward on every request that loads the session. */
 	rolling?: boolean;
+	renewStep?: number;
 	/** Seconds between expiry sweeps; 0 disables. */
 	sweepInterval?: number;
 	/** Sessions without data one address may hold; 0 means unlimited. */
@@ -170,6 +180,7 @@ export class SessionManager {
 	public readonly cookieName: string;
 	public readonly cookie: SessionCookieConfig;
 	public readonly rolling: boolean;
+	public readonly renewStep: number;
 	public readonly maxAnonymousPerIp: number;
 
 	private readonly anonymous = new Map<string, Set<Session>>();
@@ -192,6 +203,7 @@ export class SessionManager {
 			...(options.cookie?.domain ? { domain: options.cookie.domain } : {}),
 		};
 		this.rolling = options.rolling ?? true;
+		this.renewStep = options.renewStep ?? Math.min(60, Math.floor(this.ttl / 100));
 		this.maxAnonymousPerIp = options.maxAnonymousPerIp ?? 0;
 
 		const interval = options.sweepInterval ?? 300;
@@ -379,10 +391,7 @@ export function sessionMiddleware(manager: SessionManager): Middleware {
 			const session = await manager.get(id);
 			if (session) {
 				ctx.session = session;
-				if (manager.rolling) {
-					session.Renew();
-					manager.attachCookie(ctx, session);
-				}
+				if (manager.rolling && session.RenewIfDue(manager.renewStep)) manager.attachCookie(ctx, session);
 				for (const hook of manager.getAllMiddleware().values()) await hook(ctx);
 			}
 			ctx.timings.sessionMs = (Bun.nanoseconds() - started) / 1e6;
