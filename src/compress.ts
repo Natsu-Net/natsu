@@ -31,15 +31,19 @@ export interface CompressOptions {
 	dynamicQuality?: number;
 	/** How many compressed files and immutable bodies to keep. */
 	cacheEntries?: number;
+	zstd?: boolean;
+	zstdLevel?: number;
 }
 
 /** Types worth compressing. Images, fonts and video are compressed already. */
 const COMPRESSIBLE = /^(text\/|application\/(json|javascript|xml|manifest\+json|ld\+json)|image\/svg\+xml)/;
 
-type Encoding = "br" | "gzip";
+type Encoding = "zstd" | "br" | "gzip";
 
-/** What the client will accept, brotli first. `q=0` is a refusal. */
-export function negotiate(header: string | null): Encoding | undefined {
+const STATIC_ORDER: readonly Encoding[] = ["br", "gzip"];
+const DYNAMIC_ORDER: readonly Encoding[] = ["zstd", "br", "gzip"];
+
+export function negotiate(header: string | null, order: readonly Encoding[] = STATIC_ORDER): Encoding | undefined {
 	if (!header) return undefined;
 	const accepted = new Set<string>();
 	for (const part of header.toLowerCase().split(",")) {
@@ -48,12 +52,11 @@ export function negotiate(header: string | null): Encoding | undefined {
 		if (q && Number(q.slice(2)) === 0) continue;
 		accepted.add(name.trim());
 	}
-	if (accepted.has("br")) return "br";
-	if (accepted.has("gzip")) return "gzip";
-	return undefined;
+	return order.find((encoding) => accepted.has(encoding));
 }
 
-function encode(bytes: Uint8Array, encoding: Encoding, quality: number): Uint8Array {
+function encode(bytes: Uint8Array, encoding: Encoding, quality: number, zstdLevel: number): Uint8Array {
+	if (encoding === "zstd") return Bun.zstdCompressSync(bytes, { level: zstdLevel });
 	if (encoding === "gzip") return gzipSync(bytes, { level: quality >= 11 ? 9 : 6 });
 	return brotliCompressSync(bytes, {
 		params: {
@@ -64,7 +67,6 @@ function encode(bytes: Uint8Array, encoding: Encoding, quality: number): Uint8Ar
 	});
 }
 
-/** A small LRU: a Map keeps insertion order, so the first key is the oldest. */
 class Held {
 	private readonly map = new Map<string, Uint8Array>();
 	constructor(private readonly limit: number) {}
@@ -86,11 +88,14 @@ export function compress(options: CompressOptions = {}): Middleware {
 	const threshold = options.threshold ?? 1024;
 	const dynamicQuality = options.dynamicQuality ?? 5;
 	const held = new Held(options.cacheEntries ?? 512);
+	const dynamicOrder = options.zstd === false ? STATIC_ORDER : DYNAMIC_ORDER;
+	const zstdLevel = options.zstdLevel ?? 3;
 
 	return async (ctx: Context, next: () => Promise<void>): Promise<void> => {
 		await next();
 
-		const encoding = negotiate(ctx.request.headers.get("accept-encoding"));
+		const accept = ctx.request.headers.get("accept-encoding");
+		let encoding = negotiate(accept);
 		if (!encoding || ctx.method === "HEAD") return;
 
 		const response = ctx.response;
@@ -135,9 +140,11 @@ export function compress(options: CompressOptions = {}): Middleware {
 		if (key) {
 			const hit = held.get(`${key}:${encoding}`);
 			if (hit) return send(ctx, hit, encoding, type);
+		} else {
+			encoding = negotiate(accept, dynamicOrder) ?? encoding;
 		}
 
-		const out = encode(bytes, encoding, key ? 11 : dynamicQuality);
+		const out = encode(bytes, encoding, key ? 11 : dynamicQuality, zstdLevel);
 		// Brotli can lose on something already dense; never send more.
 		if (out.length >= bytes.length) return;
 		if (key) held.set(`${key}:${encoding}`, out);
