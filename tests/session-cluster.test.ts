@@ -162,4 +162,29 @@ describe("sessions shared by several processes", () => {
 		await a.close();
 		await b.close();
 	});
+
+	test("sessions another worker swept stop counting here", async () => {
+		const [a, b] = pair({ maxAnonymousPerIp: 100 });
+		const pending = relay(a, b);
+		for (let made = 0; made < 50; made++) await a.persist(a.create("203.0.113.20"));
+		await Promise.all(pending);
+		expect(b.heldCount()).toBe(50);
+		await a.sweep(Date.now() / 1000 + 365 * 24 * 3600);
+		await Promise.all(pending);
+		expect(b.heldCount()).toBe(0);
+		await a.close();
+		await b.close();
+	});
+
+	test("a hold from another worker expires here even when no release arrives", async () => {
+		const [a, b] = pair({ maxAnonymousPerIp: 100 });
+		const pending = relay(a, b);
+		for (let made = 0; made < 5; made++) await a.persist(a.create("203.0.113.21"));
+		await Promise.all(pending);
+		expect(b.heldCount("203.0.113.21")).toBe(5);
+		await b.sweep(Date.now() / 1000 + 365 * 24 * 3600);
+		expect(b.heldCount()).toBe(0);
+		await a.close();
+		await b.close();
+	});
 });

@@ -95,7 +95,7 @@ export class Session {
 		if (!adapter.patch) {
 			await adapter.save(this.toRecord());
 			this.dirty = false;
-			manager.announce({ kind: "write", id: this.id });
+			manager.announce({ kind: "write", id: this.id, expires: this.expire });
 			return;
 		}
 		const change = this.changes();
@@ -117,7 +117,7 @@ export class Session {
 		}
 		this.stored = true;
 		this.adopt(merged.data, true);
-		manager.announce({ kind: "write", id: this.id });
+		manager.announce({ kind: "write", id: this.id, expires: this.expire });
 	}
 
 	private promote(): void {
@@ -249,9 +249,9 @@ function encoded(value: unknown): string | undefined {
 }
 
 export type SessionEvent =
-	| { kind: "write"; id: string }
+	| { kind: "write"; id: string; expires?: number }
 	| { kind: "destroy"; id: string }
-	| { kind: "hold"; key: string; id: string }
+	| { kind: "hold"; key: string; id: string; expires?: number }
 	| { kind: "release"; key: string; id: string };
 
 export type SessionWatcher = (event: SessionEvent) => void;
@@ -270,7 +270,7 @@ export class SessionManager {
 	public readonly maxAnonymousPerIp: number;
 
 	private readonly anonymous = new Map<string, Set<string>>();
-	private readonly heldBy = new Map<string, string>();
+	private readonly heldBy = new Map<string, { key: string; expires: number }>();
 	private readonly watchers = new Set<SessionWatcher>();
 
 	/** id -> live instance. The identity map is what makes concurrent requests safe. */
@@ -332,24 +332,24 @@ export class SessionManager {
 
 	private hold(session: Session, key: string): void {
 		session.holder = key;
-		const held = this.track(key, session.id);
-		this.announce({ kind: "hold", key, id: session.id });
+		const held = this.track(key, session.id, session.expire);
+		this.announce({ kind: "hold", key, id: session.id, expires: session.expire });
 		for (const oldest of held) {
 			if (held.size <= this.maxAnonymousPerIp) break;
 			this.destroy(oldest).catch((error: Error) => log.warn(`[<yellow>SESSION</yellow>] dropping an anonymous session failed: ${error.message}`));
 		}
 	}
 
-	private track(key: string, id: string): Set<string> {
+	private track(key: string, id: string, expires: number): Set<string> {
 		const held = this.anonymous.get(key) ?? new Set<string>();
 		this.anonymous.set(key, held);
 		held.add(id);
-		this.heldBy.set(id, key);
+		this.heldBy.set(id, { key, expires });
 		return held;
 	}
 
 	private unhold(id: string): void {
-		const key = this.heldBy.get(id);
+		const key = this.heldBy.get(id)?.key;
 		if (key === undefined) return;
 		this.heldBy.delete(id);
 		const held = this.anonymous.get(key);
@@ -383,7 +383,7 @@ export class SessionManager {
 
 	public async applyRemote(event: SessionEvent): Promise<void> {
 		if (event.kind === "hold") {
-			if (!this.heldBy.has(event.id)) this.track(event.key, event.id);
+			if (!this.heldBy.has(event.id)) this.track(event.key, event.id, event.expires ?? Math.floor(Date.now() / 1000) + this.anonymousTtl);
 			return;
 		}
 		if (event.kind === "release") {
@@ -394,6 +394,8 @@ export class SessionManager {
 			this.forget(event.id);
 			return;
 		}
+		const held = this.heldBy.get(event.id);
+		if (held && event.expires !== undefined) held.expires = event.expires;
 		const live = this.live.get(event.id);
 		if (!live) return;
 		const record = await this.adapter.load(event.id);
@@ -476,11 +478,14 @@ export class SessionManager {
 		for (const [id, session] of this.live) {
 			if (!session.IsExpired(now)) continue;
 			session.destroyed = true;
+			const key = session.holder;
 			session.holder = undefined;
 			this.unhold(id);
+			if (key !== undefined) this.announce({ kind: "release", key, id });
 			this.live.delete(id);
 			endSession(id);
 		}
+		for (const [id, held] of [...this.heldBy]) if (held.expires <= now) this.unhold(id);
 		const removed = await this.adapter.sweep(now);
 		for (const id of socketSessionIds()) {
 			if (!this.live.has(id) && !(await this.adapter.load(id))) endSession(id);
@@ -504,6 +509,10 @@ export class SessionManager {
 
 	public getAllMiddleware(): ReadonlyMap<string, SessionHook> {
 		return this.hooks;
+	}
+
+	public heldCount(key?: string): number {
+		return key === undefined ? this.heldBy.size : (this.anonymous.get(key)?.size ?? 0);
 	}
 
 	public liveCount(): number {
