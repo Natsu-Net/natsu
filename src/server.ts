@@ -153,6 +153,8 @@ export class Application {
 	private serverRef: NatsuServer | undefined;
 	private internalRef: NatsuServer | undefined;
 	private dropInternal: (() => void) | undefined;
+	private startOptions: StartOptions = {};
+	private internalOptions: InternalListenOptions | undefined;
 	private errorHandler: ErrorHandler | undefined;
 	private upgradeGuardHandler: UpgradeGuard | undefined;
 	private notFoundHandler: Handler | undefined;
@@ -595,6 +597,7 @@ export class Application {
 		if (this.serverRef) return this.reload(options);
 
 		this.chain = compose([...this.builtins(), ...this.userMiddleware]);
+		this.startOptions = options;
 		this.serverRef = Bun.serve(this.serveOptions(options));
 		setLiveServer(this.serverRef);
 		if (options.liveHooks) setLiveHooks(options.liveHooks);
@@ -610,12 +613,17 @@ export class Application {
 	public listenInternal(options: InternalListenOptions): NatsuServer {
 		if (this.internalRef) return this.internalRef;
 		if (options.secret.length < 16) throw new TypeError("natsu: an internal listener secret is at least 16 characters");
-		const { intercept: _ignored, ...start } = options.start ?? {};
-		const base = this.serveOptions({ ...start, port: options.port ?? 0, hostname: options.hostname ?? "127.0.0.1", reusePort: false });
-		const server = Bun.serve(wrapServe(base, (handler) => fromPeer(handler, options.secret))) as unknown as NatsuServer;
+		this.internalOptions = options;
+		const server = Bun.serve(this.internalServeOptions(options)) as unknown as NatsuServer;
 		this.internalRef = server;
 		this.dropInternal = addLiveServer(server);
 		return server;
+	}
+
+	private internalServeOptions(options: InternalListenOptions): ServeOptions<NatsuSocketData> {
+		const { intercept: _ignored, ...start } = options.start ?? {};
+		const base = this.serveOptions({ ...start, port: options.port ?? 0, hostname: options.hostname ?? "127.0.0.1", reusePort: false });
+		return wrapServe(base, (handler) => fromPeer(handler, options.secret));
 	}
 
 	public get internalServer(): NatsuServer | undefined {
@@ -629,7 +637,9 @@ export class Application {
 	public reload(options: StartOptions = {}): NatsuServer {
 		if (!this.serverRef) throw new Error("natsu: reload() before start()");
 		this.chain = compose([...this.builtins(), ...this.userMiddleware]);
-		this.serverRef.reload(this.serveOptions(options));
+		this.startOptions = { ...this.startOptions, ...options };
+		this.serverRef.reload(this.serveOptions(this.startOptions));
+		if (this.internalRef && this.internalOptions) this.internalRef.reload(this.internalServeOptions(this.internalOptions));
 		return this.serverRef;
 	}
 

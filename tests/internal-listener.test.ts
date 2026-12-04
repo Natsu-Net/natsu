@@ -118,4 +118,22 @@ describe("listenInternal", () => {
 		expect(app.internalServer).toBeUndefined();
 		await expect(fetch(`${origin}/who`)).rejects.toThrow();
 	});
+
+	test("a reload keeps the intercept and gives the internal listener the new routes", async () => {
+		const server = await app.start({
+			port: 0,
+			hostname: "127.0.0.1",
+			quiet: true,
+			intercept: (request) => (new URL(request.url).pathname === "/who" ? new Response("elsewhere") : undefined),
+		});
+		const internal = app.listenInternal({ secret: SECRET });
+		new Router().get("/late", (ctx) => {
+			ctx.response.body = "late route";
+		});
+		app.reload();
+		expect(await (await fetch(`${server.url.origin}/who`)).text()).toBe("elsewhere");
+		expect(await (await fetch(`${server.url.origin}/late`)).text()).toBe("late route");
+		const late = await fetch(`${internal.url.origin}/late`, { headers: { [INTERNAL_SECRET_HEADER]: SECRET, [INTERNAL_PEER_HEADER]: "203.0.113.8" } });
+		expect(await late.text()).toBe("late route");
+	});
 });
