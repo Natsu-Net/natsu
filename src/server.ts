@@ -8,6 +8,7 @@
  */
 
 import type { BunRequest, ServeOptions } from "bun";
+import { timingSafeEqual } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Context, type Handler, type Middleware, type NatsuServer, type NatsuSocketData, type ResponseBody } from "./context.ts";
@@ -18,7 +19,7 @@ import { type Session, SessionManager, sessionMiddleware } from "./session/sessi
 import { StaticFiles } from "./static.ts";
 import { isIslandRequest, refuseBeforeHandler, refuseWithoutRoute } from "./navigate.ts";
 import { type LocalePrefixOptions, type LocaleRouting, isExcluded, localeRouting, localizeHtml, localizeTarget, splitLocale, strippedRequest } from "./locale.ts";
-import { SOCKET_PATH, type LiveHooks, configureLive, liveWebSocketHandler, sameOriginSocket, setLiveHooks, setLiveServer, socketCountFor, upgradeLive } from "./live.ts";
+import { SOCKET_PATH, type LiveHooks, addLiveServer, configureLive, liveWebSocketHandler, sameOriginSocket, setLiveHooks, setLiveServer, socketCountFor, upgradeLive } from "./live.ts";
 
 export type ErrorHandler = (error: Error, ctx: Context) => void | Promise<void>;
 
@@ -64,6 +65,71 @@ export interface StartOptions {
 	 * Response to refuse, or undefined once upgraded.
 	 */
 	upgrade?: (request: Request, server: NatsuServer) => Response | undefined;
+	intercept?: Interceptor;
+}
+
+export const UPGRADED: unique symbol = Symbol("natsu.upgraded");
+
+export type Interception = Response | typeof UPGRADED | undefined;
+
+export type Interceptor = (request: Request, server: NatsuServer) => Interception | Promise<Interception>;
+
+export const INTERNAL_SECRET_HEADER = "x-natsu-internal-secret";
+export const INTERNAL_PEER_HEADER = "x-natsu-peer";
+
+export interface InternalListenOptions {
+	secret: string;
+	hostname?: string;
+	port?: number;
+	start?: StartOptions;
+}
+
+type ServeHandler = (request: BunRequest, server: NatsuServer) => Response | Promise<Response | undefined> | undefined;
+
+function intercepted(handler: ServeHandler, intercept: Interceptor): ServeHandler {
+	return async (request, server) => {
+		const answer = await intercept(request, server);
+		if (answer === UPGRADED) return undefined;
+		if (answer) return answer;
+		return handler(request, server);
+	};
+}
+
+function sameSecret(given: string | null, secret: string): boolean {
+	if (!given) return false;
+	const a = Buffer.from(given);
+	const b = Buffer.from(secret);
+	return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function peerServer(server: NatsuServer, peer: string): NatsuServer {
+	const address = peer ? { address: peer, family: peer.includes(":") ? "IPv6" : "IPv4", port: 0 } : null;
+	return new Proxy(server, {
+		get(target, property) {
+			if (property === "requestIP") return () => address;
+			const value = Reflect.get(target, property, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
+function fromPeer(handler: ServeHandler, secret: string): ServeHandler {
+	return (request, server) => {
+		if (!sameSecret(request.headers.get(INTERNAL_SECRET_HEADER), secret)) return new Response("Forbidden", { status: 403 });
+		const peer = request.headers.get(INTERNAL_PEER_HEADER) ?? "";
+		request.headers.delete(INTERNAL_SECRET_HEADER);
+		request.headers.delete(INTERNAL_PEER_HEADER);
+		return handler(request, peerServer(server, peer));
+	};
+}
+
+function wrapServe<T extends { routes?: unknown; fetch?: unknown }>(options: T, wrap: (handler: ServeHandler) => ServeHandler): T {
+	const routes = options.routes as Record<string, ServeHandler> | undefined;
+	return {
+		...options,
+		routes: routes ? Object.fromEntries(Object.entries(routes).map(([path, handler]) => [path, wrap(handler)])) : routes,
+		fetch: wrap(options.fetch as ServeHandler),
+	};
 }
 
 function ownLimits(handler: Partial<Bun.WebSocketHandler<never>> | undefined): Partial<Bun.WebSocketHandler<never>> {
@@ -85,6 +151,8 @@ export class Application {
 	private readonly userMiddleware: Middleware[] = [];
 	private chain: ((ctx: Context, terminal: Terminal) => Promise<void>) | undefined;
 	private serverRef: NatsuServer | undefined;
+	private internalRef: NatsuServer | undefined;
+	private dropInternal: (() => void) | undefined;
 	private errorHandler: ErrorHandler | undefined;
 	private upgradeGuardHandler: UpgradeGuard | undefined;
 	private notFoundHandler: Handler | undefined;
@@ -409,7 +477,16 @@ export class Application {
 			silenceSeconds: General.socketSilenceTimeout,
 		});
 		const terminal = this.terminalFor(undefined);
+		const serve = this.baseServeOptions(options, live, General, terminal);
+		return options.intercept ? wrapServe(serve, (handler) => intercepted(handler, options.intercept!)) : serve;
+	}
 
+	private baseServeOptions(
+		options: StartOptions,
+		live: boolean,
+		General: NatsuConfig["General"],
+		terminal: Terminal,
+	): ServeOptions<NatsuSocketData> {
 		return {
 			port: options.port ?? this.config.General.port,
 			hostname: options.hostname ?? this.config.General.listenOn,
@@ -530,6 +607,21 @@ export class Application {
 		return this.serverRef;
 	}
 
+	public listenInternal(options: InternalListenOptions): NatsuServer {
+		if (this.internalRef) return this.internalRef;
+		if (options.secret.length < 16) throw new TypeError("natsu: an internal listener secret is at least 16 characters");
+		const { intercept: _ignored, ...start } = options.start ?? {};
+		const base = this.serveOptions({ ...start, port: options.port ?? 0, hostname: options.hostname ?? "127.0.0.1", reusePort: false });
+		const server = Bun.serve(wrapServe(base, (handler) => fromPeer(handler, options.secret))) as unknown as NatsuServer;
+		this.internalRef = server;
+		this.dropInternal = addLiveServer(server);
+		return server;
+	}
+
+	public get internalServer(): NatsuServer | undefined {
+		return this.internalRef;
+	}
+
 	/**
 	 * Swap in the current route table without dropping connections — this is
 	 * what makes `restart()` graceful.
@@ -546,10 +638,13 @@ export class Application {
 	 * true to cut active connections immediately.
 	 */
 	public async stop(force = false): Promise<void> {
-		if (!this.serverRef) return;
+		const internal = this.internalRef;
+		this.internalRef = undefined;
+		this.dropInternal?.();
+		this.dropInternal = undefined;
 		const server = this.serverRef;
 		this.serverRef = undefined;
-		await server.stop(force);
+		await Promise.all([server?.stop(force), internal?.stop(force)]);
 	}
 
 	public async restart(options: StartOptions = {}): Promise<NatsuServer> {
