@@ -100,8 +100,8 @@ export type { CompressOptions } from "./src/compress.ts";
 export type { CachedPage, PageCacheOptions, PageCacheOutcome, PageRender } from "./src/page-cache.ts";
 export type { Nav, NavigateOptions } from "./src/navigate.ts";
 export type { PwaIcon, PwaManifest, PwaOptions, PwaText } from "./src/pwa.ts";
-export type { SessionAdapter, SessionRecord, MaybePromise } from "./src/session/adapter.ts";
-export type { SessionHook, SessionManagerOptions } from "./src/session/session.ts";
+export type { SessionAdapter, SessionPatch, SessionRecord, MaybePromise } from "./src/session/adapter.ts";
+export type { SessionEvent, SessionHook, SessionManagerOptions, SessionWatcher } from "./src/session/session.ts";
 export type {
 	CacheConfig,
 	DeepPartial,

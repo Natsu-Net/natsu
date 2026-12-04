@@ -19,10 +19,18 @@ export interface SessionRecord {
 	expires: number;
 }
 
+export interface SessionPatch {
+	set: Record<string, unknown>;
+	unset: string[];
+	expires: number;
+	create: boolean;
+}
+
 export interface SessionAdapter {
 	readonly name: string;
 	load(id: string): MaybePromise<SessionRecord | undefined>;
 	save(record: SessionRecord): MaybePromise<void>;
+	patch?(id: string, change: SessionPatch): MaybePromise<SessionRecord | undefined>;
 	destroy(id: string): MaybePromise<void>;
 	/** Delete everything already expired at `now`; returns how many went. */
 	sweep(now?: number): MaybePromise<number>;
@@ -55,6 +63,17 @@ export class MemoryAdapter implements SessionAdapter {
 
 	public save(record: SessionRecord): void {
 		this.rows.set(record.id, { id: record.id, data: snapshot(record.data), expires: record.expires });
+	}
+
+	public patch(id: string, change: SessionPatch): SessionRecord | undefined {
+		const row = this.rows.get(id);
+		if (!row && !change.create) return undefined;
+		const data = row ? snapshot(row.data) : {};
+		for (const key of change.unset) delete data[key];
+		Object.assign(data, snapshot(change.set));
+		const record = { id, data, expires: Math.floor(change.expires) };
+		this.rows.set(id, { ...record, data: snapshot(data) });
+		return record;
 	}
 
 	public destroy(id: string): void {
